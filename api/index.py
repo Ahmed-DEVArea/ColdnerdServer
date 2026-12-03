@@ -7,6 +7,7 @@ from flask import Flask, request, jsonify, make_response
 from upstash_redis import Redis
 import os
 import json
+import re
 import uuid
 import time
 import base64
@@ -156,21 +157,53 @@ _DEFAULT_VERSION_MANIFEST = {
 }
 
 
-def get_version_manifest(r) -> dict:
-    raw = r.get("version:manifest")
+# White-label builds (e.g. XMark) poll /api/version?brand=<brand> and get their
+# own manifest, stored under ``version:manifest:<brand>``. A brand nobody has
+# published yet answers version 0.0.0, so its apps see no update.
+_DEFAULT_BRAND_MANIFEST = dict(_DEFAULT_VERSION_MANIFEST, version="0.0.0", min_supported="0.0.0")
+_WL_BRANDS_KEY = "wl:brands"
+
+
+def _brand_slug(value) -> str:
+    """'XMark' → 'xmark'; '' / 'coldnerd' → '' (the main ColdNerd manifest)."""
+    slug = re.sub(r"[^a-z0-9-]", "", str(value or "").strip().lower())[:40]
+    return "" if slug in ("", "coldnerd") else slug
+
+
+def _manifest_key(brand: str = "") -> str:
+    return f"version:manifest:{brand}" if brand else "version:manifest"
+
+
+def get_version_manifest(r, brand: str = "") -> dict:
+    default = _DEFAULT_BRAND_MANIFEST if brand else _DEFAULT_VERSION_MANIFEST
+    raw = r.get(_manifest_key(brand))
     if not raw:
-        return dict(_DEFAULT_VERSION_MANIFEST)
+        return dict(default)
     try:
         data = json.loads(raw) if isinstance(raw, str) else raw
-        merged = dict(_DEFAULT_VERSION_MANIFEST)
+        merged = dict(default)
         merged.update(data or {})
         return merged
     except Exception:
-        return dict(_DEFAULT_VERSION_MANIFEST)
+        return dict(default)
 
 
-def save_version_manifest(r, manifest: dict) -> None:
-    r.set("version:manifest", json.dumps(manifest))
+def save_version_manifest(r, manifest: dict, brand: str = "") -> None:
+    r.set(_manifest_key(brand), json.dumps(manifest))
+    if brand:
+        brands = get_wl_brands(r)
+        if brand not in brands:
+            brands.append(brand)
+            r.set(_WL_BRANDS_KEY, json.dumps(sorted(brands)))
+
+
+def get_wl_brands(r) -> list:
+    raw = r.get(_WL_BRANDS_KEY)
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else (raw or [])
+        return [b for b in data if isinstance(b, str)]
+    except Exception:
+        return []
 
 
 @app.route("/api/version", methods=["GET", "OPTIONS"])
@@ -187,11 +220,12 @@ def api_version():
     """
     if request.method == "OPTIONS":
         return cors({}, 200)
+    brand = _brand_slug(request.args.get("brand", ""))
     try:
         r = get_redis()
-        m = get_version_manifest(r)
+        m = get_version_manifest(r, brand)
     except Exception:
-        m = dict(_DEFAULT_VERSION_MANIFEST)
+        m = dict(_DEFAULT_BRAND_MANIFEST if brand else _DEFAULT_VERSION_MANIFEST)
     return cors(m, 200)
 
 
@@ -208,7 +242,8 @@ def admin_set_version():
         return cors({"success": False, "error": "Unauthorized"}, 401)
     d = request.get_json(silent=True) or {}
     r = get_redis()
-    cur = get_version_manifest(r)
+    brand = _brand_slug(d.get("brand", ""))     # set → a white-label brand's own manifest
+    cur = get_version_manifest(r, brand)
     for k in ("version", "url", "sha256", "min_supported", "notes"):
         if k in d and d[k] is not None:
             cur[k] = str(d[k]).strip()
@@ -216,8 +251,22 @@ def admin_set_version():
         cur["mandatory"] = bool(d["mandatory"])
     if not cur.get("version") or not cur.get("url"):
         return cors({"success": False, "error": "version and url are required"}, 400)
-    save_version_manifest(r, cur)
-    return cors({"success": True, "manifest": cur})
+    if brand:
+        cur["published_at"] = int(time.time())
+    save_version_manifest(r, cur, brand)
+    return cors({"success": True, "manifest": cur, "brand": brand})
+
+
+@app.route("/api/admin/whitelabel", methods=["GET", "OPTIONS"])
+def admin_whitelabel_list():
+    """Admin-only: every white-label brand and its live update manifest."""
+    if request.method == "OPTIONS":
+        return cors({}, 200)
+    if not verify_admin(request):
+        return cors({"success": False, "error": "Unauthorized"}, 401)
+    r = get_redis()
+    brands = [{"brand": b, "manifest": get_version_manifest(r, b)} for b in get_wl_brands(r)]
+    return cors({"success": True, "brands": brands})
 
 
 def save_lic(r, k, d):
